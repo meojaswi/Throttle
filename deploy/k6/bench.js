@@ -4,6 +4,7 @@
 //   docker compose run --rm -e SCENARIO=overhead   k6
 //   docker compose run --rm -e SCENARIO=throughput k6
 //   sh deploy/k6/resilience.sh        # resilience needs Redis stopped mid-run
+//   sh deploy/k6/failover.sh          # failover needs Redis killed or frozen mid-run
 //
 // The client key is the X-Forwarded-For value: k6 runs inside the compose
 // network, which the servers trust as a proxy.
@@ -46,6 +47,7 @@ const scenarios = {
     healthz: arrival(1000, '30s', 'healthz'),
     hello: arrival(1000, '30s', 'manyKeys', '35s'),
   },
+  failover: { load: arrival(1000, __ENV.DURATION || '60s', 'manyKeys') },
   throughput: { load: { executor: 'constant-vus', vus: 100, duration: '30s', exec: 'manyKeys' } },
 };
 if (!scenarios[SCENARIO]) throw new Error(`unknown SCENARIO "${SCENARIO}"`);
@@ -53,7 +55,7 @@ if (!scenarios[SCENARIO]) throw new Error(`unknown SCENARIO "${SCENARIO}"`);
 export const options = {
   scenarios: scenarios[SCENARIO],
   discardResponseBodies: true,
-  summaryTrendStats: ['med', 'p(99)'],
+  summaryTrendStats: ['med', 'p(99)', 'max'],
 };
 
 export function setup() {
@@ -120,6 +122,9 @@ export function handleSummary(data) {
       `/api/hello (limiter):  p50 ${stat('hello_ms', 'med')} ms, p99 ${stat('hello_ms', 'p(99)')} ms`,
       'load:            1000 req/s on each route, 30s each, one after the other',
     );
+  }
+  if (SCENARIO === 'failover') {
+    lines.push(`latency:         p50 ${stat('hello_ms', 'med')} ms, p99 ${stat('hello_ms', 'p(99)')} ms, max ${stat('hello_ms', 'max')} ms`);
   }
   if (SCENARIO === 'throughput') {
     lines.push(

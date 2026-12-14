@@ -144,24 +144,37 @@ docker compose run --rm -e SCENARIO=accuracy   k6   # one key, 5x the limit, 60s
 docker compose run --rm -e SCENARIO=overhead   k6   # limited route vs /healthz
 docker compose run --rm -e SCENARIO=throughput k6   # 100 virtual users, a new key per request
 sh deploy/k6/resilience.sh                          # one key, Redis stopped at 20s, restarted at 40s
+sh deploy/k6/failover.sh                            # time to switch to memory when Redis crashes
+sh deploy/k6/failover.sh hang                       # the same when Redis freezes
 ```
 
 ### Results
 
-Local load test results, not production traffic. Measured on 2026-11-14 on
-one laptop that ran everything, including the load generator: Intel Core
+**About 13,000 req/s across 3 instances, 0.4 ms median (2.2 ms p99) added by the
+limiter, and a switch to memory within about 110 ms of Redis failing, with no
+failed requests.**
+
+Local load test results, not production traffic. Accuracy and resilience were
+measured on 2026-11-14, the rest on 2026-12-14, on one laptop that ran
+everything, including the load generator: Intel Core
 i5-12450H (12 threads), 16 GB RAM, Windows 11, Docker Desktop with 12 CPUs
 and 8 GB. Three instances, one Redis 7.4, limit 100 req/s with burst 100.
 
 | Claim | Result | Conditions |
 |---|---|---|
 | Accuracy | 6,099 requests allowed against 6,100 expected: 0.02% under the limit | One key, 500 req/s offered for 60s across 3 instances |
-| Overhead | Limiter call p50 0.31 ms, p99 1.9 ms. End to end, the limited route was 0.27 ms slower at p50 and 1.0 ms slower at p99 than `/healthz` (0.99 vs 0.72 ms, 3.14 vs 2.14 ms) | 1,000 req/s per route for 30s, every request allowed |
+| Overhead | Limiter call p50 0.40 ms, p99 2.2 ms, 97% of calls under 1 ms. End to end, the limited route was 0.45 ms slower at p50 and 1.4 ms slower at p99 than `/healthz` (1.31 vs 0.86 ms, 4.01 vs 2.58 ms) | 1,000 req/s per route for 30s, every request allowed. Median of 3 runs; the call p99 is interpolated from histogram buckets |
 | Resilience | 0 server errors in 30,001 requests while Redis was stopped for 20s and restarted. Requests were served from Redis again after the restart | One key, 500 req/s offered for 60s |
-| Throughput | 13,183 req/s sustained, 0% rejected, p50 5.4 ms, p99 35.6 ms | 100 virtual users for 30s, 395,493 requests, a new key per request |
+| Throughput | 12,998 req/s sustained (runs: 12,679 to 13,175), 0% rejected, p50 6.2 ms, p99 29 ms | 100 virtual users for 30s, a new key per request. Median of 3 runs |
+| Failover | Each instance gave its first answer from memory 51 to 59 ms after Redis failed, and its last request waiting on Redis finished within 109 ms. 0 errors in 160,002 requests | 1,000 req/s. Redis killed 5 times (`SIGKILL`) and frozen 5 times (`SIGSTOP`), timed on each of 3 instances |
 
-Two things the resilience run shows that you should know about:
+Three things these runs show that you should know about:
 
+- **Failover time is the timeout.** Requests that reach a dead Redis wait out
+  the middleware's 50 ms `Timeout` before memory answers. At this load that
+  was 16 to 20 requests per instance. A lower `Timeout` switches faster but
+  trips more easily on a slow Redis. The wait repeats after each cooldown
+  while Redis stays down.
 - **The limit multiplies during an outage.** With Redis down, each instance
   enforces the limit on its own: the allowed rate went from 100 req/s to
   300 req/s (3 instances), then back to 100 req/s after recovery.
@@ -171,7 +184,8 @@ Two things the resilience run shows that you should know about:
   flight tries Redis and each failure counts as a trip.
 
 Throughput mostly measures this laptop: k6, nginx, Redis and the three
-servers shared the same 12 threads.
+servers shared the same 12 threads. At that load the machine is saturated and
+the limiter call itself slows to p50 3.4 ms, p99 19 ms.
 
 ## Why it's production-grade
 
