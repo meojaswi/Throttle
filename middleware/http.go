@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/example/ratelimiter/limiter"
+	"github.com/meojaswi/Throttle/limiter"
 )
 
 // KeyFunc extracts the identity to limit on (IP, API key, user ID...).
@@ -35,6 +35,10 @@ type Options struct {
 	// (false). Most public APIs fail open; auth/OTP endpoints should fail closed.
 	FailOpen bool
 	Logger   *slog.Logger
+	// Observe, if set, is called once per limited request with the outcome
+	// ("allowed", "limited" or "error") and the limiter call duration.
+	// Requests skipped via ErrSkip are not reported. Hook for metrics.
+	Observe func(outcome string, d time.Duration)
 }
 
 // RateLimit returns middleware that enforces the limit and sets the standard
@@ -48,6 +52,9 @@ func RateLimit(opts Options) func(http.Handler) http.Handler {
 	}
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
+	}
+	if opts.Observe == nil {
+		opts.Observe = func(string, time.Duration) {}
 	}
 
 	return func(next http.Handler) http.Handler {
@@ -67,10 +74,13 @@ func RateLimit(opts Options) func(http.Handler) http.Handler {
 				cost = opts.Cost(r)
 			}
 
+			start := time.Now()
 			ctx, cancel := context.WithTimeout(r.Context(), opts.Timeout)
 			res, err := opts.Limiter.Allow(ctx, key, cost)
 			cancel()
+			d := time.Since(start)
 			if err != nil {
+				opts.Observe("error", d)
 				opts.Logger.Error("rate limiter error", "err", err, "key", key)
 				if opts.FailOpen {
 					next.ServeHTTP(w, r)
@@ -86,10 +96,12 @@ func RateLimit(opts Options) func(http.Handler) http.Handler {
 			h.Set("RateLimit-Reset", ceilSeconds(res.ResetAfter))
 
 			if !res.Allowed {
+				opts.Observe("limited", d)
 				h.Set("Retry-After", ceilSeconds(res.RetryAfter))
 				http.Error(w, "too many requests", http.StatusTooManyRequests)
 				return
 			}
+			opts.Observe("allowed", d)
 			next.ServeHTTP(w, r)
 		})
 	}

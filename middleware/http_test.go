@@ -6,9 +6,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
+	"time"
 
-	"github.com/example/ratelimiter/limiter"
+	"github.com/meojaswi/Throttle/limiter"
 )
 
 func handler() http.Handler {
@@ -78,5 +80,42 @@ func TestTrustedProxyIP(t *testing.T) {
 	req.RemoteAddr = "198.51.100.1:1234"
 	if k, _ := kf(req); k != "ip:198.51.100.1" {
 		t.Fatalf("spoofed XFF was trusted: %q", k)
+	}
+}
+
+func TestObserve(t *testing.T) {
+	var got []string
+	obs := func(outcome string, d time.Duration) {
+		if d < 0 {
+			t.Errorf("negative duration %v", d)
+		}
+		got = append(got, outcome)
+	}
+	serve := func(o Options) int {
+		req := httptest.NewRequest("GET", "/", nil)
+		rec := httptest.NewRecorder()
+		RateLimit(o)(handler()).ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	m, _ := limiter.NewMemory(limiter.Rule{Rate: 1, Burst: 1})
+	defer m.Close()
+	serve(Options{Limiter: m, KeyFunc: KeyByIP, Observe: obs}) // allowed
+	serve(Options{Limiter: m, KeyFunc: KeyByIP, Observe: obs}) // limited
+	serve(Options{Limiter: broken{}, KeyFunc: KeyByIP, FailOpen: true, Observe: obs})
+	serve(Options{Limiter: broken{}, KeyFunc: KeyByIP, FailOpen: false, Observe: obs})
+	skip := func(*http.Request) (string, error) { return "", ErrSkip }
+	serve(Options{Limiter: m, KeyFunc: skip, Observe: obs}) // not reported
+
+	want := []string{"allowed", "limited", "error", "error"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("outcomes = %v, want %v", got, want)
+	}
+
+	// No observer: same responses as before the hook existed.
+	m2, _ := limiter.NewMemory(limiter.Rule{Rate: 1, Burst: 1})
+	defer m2.Close()
+	if a, b := serve(Options{Limiter: m2, KeyFunc: KeyByIP}), serve(Options{Limiter: m2, KeyFunc: KeyByIP}); a != 200 || b != 429 {
+		t.Fatalf("nil observer: got %d, %d want 200, 429", a, b)
 	}
 }

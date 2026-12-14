@@ -71,6 +71,108 @@ mux.Handle("POST /api/otp", otpMW(otpHandler))
 Use a different key prefix for each limiter; the two algorithms store
 different fields under their keys.
 
+### Metrics hook
+
+`Options.Observe` is called once per limited request with the outcome
+(`"allowed"`, `"limited"` or `"error"`) and how long the limiter call took.
+The middleware has no metrics dependency; plug in whatever you use:
+
+```go
+mw := middleware.RateLimit(middleware.Options{
+    Limiter: lim, KeyFunc: middleware.KeyByIP,
+    Observe: func(outcome string, d time.Duration) {
+        requests.WithLabelValues("/api", outcome).Inc()
+        latency.WithLabelValues("/api").Observe(d.Seconds())
+    },
+})
+```
+
+Keep the client key out of metric labels: one series per IP grows without
+bound. `cmd/server` shows the full Prometheus wiring, including a counter fed
+by `Fallback.OnError`.
+
+### Demo server configuration
+
+`cmd/server` serves Prometheus metrics at `GET /metrics` and reads:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `REDIS_ADDR` | `localhost:6379` | Redis address |
+| `PORT` | `8080` | Listen port |
+| `RATE` | `5` | `/api/hello` tokens per second |
+| `BURST` | `10` | `/api/hello` bucket size |
+| `TRUSTED_PROXIES` | unset | Comma separated CIDRs. When set, clients are keyed with `KeyByTrustedProxyIP`; otherwise `KeyByIP` |
+
+A value that cannot be parsed stops the server at startup.
+
+## Observability and load tests
+
+One command starts Redis, three server instances behind nginx, Prometheus,
+Loki, Alloy (ships container logs to Loki) and Grafana:
+
+```bash
+docker compose up -d --build
+```
+
+| What | Where |
+|---|---|
+| Grafana dashboard (no login) | http://localhost:3000 |
+| Prometheus | http://localhost:9090 |
+| The API, through nginx | http://localhost:8088/api/hello |
+
+The dashboard shows request rate by outcome, allowed rate against the
+configured limit, limiter latency (p50, p99), fallback trips and the server
+logs. This stack is for local use only: Grafana allows anonymous admin, so
+all ports are bound to 127.0.0.1.
+
+```
+k6 ──► nginx ──► throttle ×3 ──► Redis
+                  │       │
+             /metrics   JSON logs
+                  │       │
+             Prometheus  Alloy ──► Loki
+                   └──► Grafana ◄──┘
+```
+
+### Load scenarios
+
+The servers in the stack run with `RATE=100 BURST=100`. k6 runs inside the
+compose network and picks the client key by setting `X-Forwarded-For`.
+
+```bash
+docker compose run --rm -e SCENARIO=accuracy   k6   # one key, 5x the limit, 60s
+docker compose run --rm -e SCENARIO=overhead   k6   # limited route vs /healthz
+docker compose run --rm -e SCENARIO=throughput k6   # 100 virtual users, a new key per request
+sh deploy/k6/resilience.sh                          # one key, Redis stopped at 20s, restarted at 40s
+```
+
+### Results
+
+Local load test results, not production traffic. Measured on 2026-11-14 on
+one laptop that ran everything, including the load generator: Intel Core
+i5-12450H (12 threads), 16 GB RAM, Windows 11, Docker Desktop with 12 CPUs
+and 8 GB. Three instances, one Redis 7.4, limit 100 req/s with burst 100.
+
+| Claim | Result | Conditions |
+|---|---|---|
+| Accuracy | 6,099 requests allowed against 6,100 expected: 0.02% under the limit | One key, 500 req/s offered for 60s across 3 instances |
+| Overhead | Limiter call p50 0.31 ms, p99 1.9 ms. End to end, the limited route was 0.27 ms slower at p50 and 1.0 ms slower at p99 than `/healthz` (0.99 vs 0.72 ms, 3.14 vs 2.14 ms) | 1,000 req/s per route for 30s, every request allowed |
+| Resilience | 0 server errors in 30,001 requests while Redis was stopped for 20s and restarted. Requests were served from Redis again after the restart | One key, 500 req/s offered for 60s |
+| Throughput | 13,183 req/s sustained, 0% rejected, p50 5.4 ms, p99 35.6 ms | 100 virtual users for 30s, 395,493 requests, a new key per request |
+
+Two things the resilience run shows that you should know about:
+
+- **The limit multiplies during an outage.** With Redis down, each instance
+  enforces the limit on its own: the allowed rate went from 100 req/s to
+  300 req/s (3 instances), then back to 100 req/s after recovery.
+- **The breaker trips more often than once per cooldown.** Each instance
+  recorded about 70 fallback trips in the 20s outage, not the 10 that one
+  trip per 2s cooldown would give. When the cooldown ends, every request in
+  flight tries Redis and each failure counts as a trip.
+
+Throughput mostly measures this laptop: k6, nginx, Redis and the three
+servers shared the same 12 threads.
+
 ## Why it's production-grade
 
 | Concern | How it's handled |
@@ -88,7 +190,12 @@ different fields under their keys.
 
 ## Next steps for real deployment
 
-- Add Prometheus counters in the middleware (`allowed_total`, `limited_total`, `limiter_errors_total`) and in `Fallback.OnError`.
+- Divide the local fallback limit by the instance count, so a Redis outage does not multiply the limit.
+- Give `Fallback` a half-open state, so one probe request tests Redis after the cooldown instead of every request in flight.
 - Different rules per route/plan: create one `Redis` limiter per rule with its own prefix (`rl:free:`, `rl:pro:`).
 - Redis Cluster: pass a `*redis.ClusterClient`; each bucket is a single key so no cross-slot issues.
 - Requires Redis 5+ (scripts call `TIME` before writing; default effect replication handles this).
+
+## License
+
+[MIT](LICENSE)

@@ -1,0 +1,9 @@
+global:
+  scrape_interval: 2s
+
+scrape_configs:
+  - job_name: throttle
+    dns_sd_configs:
+      - names: [throttle] # one A record per replica
+        type: A
+        port: 8080
